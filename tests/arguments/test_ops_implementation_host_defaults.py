@@ -113,6 +113,18 @@ def _set_host(monkeypatch: pytest.MonkeyPatch, host: str, *, apex_mlu: bool = Fa
         monkeypatch.setattr(gpu_mod, "get_gpu_compute_capability", lambda: 90)
 
 
+@pytest.mark.parametrize(
+    "op,variant,impl",
+    [("mhc", "pre", "ligerkernel_mlu"), ("dsa_indexer", "deepseek_v4", "flashmla_mlu")],
+)
+def test_mlu_resolution_rejects_non_mlu_builds(monkeypatch, op, variant, impl):
+    _set_host(monkeypatch, "mlu")
+    monkeypatch.setattr(import_utils, "is_flash_mla_mlu_available", lambda: False)
+    assert impl not in registry_mod.OP_REGISTRY.list_available(op, variant)
+    with pytest.raises(RuntimeError, match="requires the MLU build"):
+        registry_mod.resolve_op(op, variant, impl)
+
+
 def test_host_fields_default_to_none():
     defaults = {name: f.default for name, f in OpsImplementationConfig.__dataclass_fields__.items()}
     assert {name: defaults[name] for name in _HOST_FIELDS} == dict.fromkeys(_HOST_FIELDS)
@@ -196,8 +208,9 @@ def test_explicit_npu_value_raises_off_npu(field_name: str, value: str, monkeypa
 
 def test_explicit_gpu_value_is_kept_on_mlu(monkeypatch: pytest.MonkeyPatch):
     _set_host(monkeypatch, "mlu", mlu_liger=True)
-    config = OpsImplementationConfig(rms_norm_implementation="liger_kernel")
+    config = OpsImplementationConfig(rms_norm_implementation="liger_kernel", mhc_implementation="ligerkernel_mlu")
     assert config.rms_norm_implementation == "liger_kernel"
+    assert config.mhc_implementation == "ligerkernel_mlu"
 
 
 def test_explicit_liger_without_mlu_build_raises_on_mlu(monkeypatch: pytest.MonkeyPatch):
@@ -205,6 +218,8 @@ def test_explicit_liger_without_mlu_build_raises_on_mlu(monkeypatch: pytest.Monk
     _set_host(monkeypatch, "mlu")
     with pytest.raises(ValueError, match="requires the Cambricon MLU liger_kernel build"):
         OpsImplementationConfig(rms_norm_implementation="liger_kernel")
+    with pytest.raises(ValueError, match="mhc_implementation='ligerkernel_mlu' requires the Cambricon MLU"):
+        OpsImplementationConfig(mhc_implementation="ligerkernel_mlu")
 
 
 def test_unset_fields_resolve_to_mlu_liger_defaults(monkeypatch: pytest.MonkeyPatch):

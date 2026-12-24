@@ -1708,6 +1708,7 @@ _AITER_ATTENTION_IMPLEMENTATIONS = frozenset(
 # ``liger_kernel`` rows resolve against the Cambricon MLU liger build, which keeps
 # the upstream ``liger_kernel.ops.*`` API; ``is_liger_kernel_mlu_available`` gates it.
 _MLU_ALLOWED: Dict[str, frozenset] = {
+    "mhc_implementation": frozenset({"ligerkernel_mlu"}),
     "rms_norm_implementation": frozenset({"liger_kernel"}),
     "rotary_pos_emb_implementation": frozenset({"liger_kernel"}),
     "rotary_pos_emb_vision_implementation": frozenset({"liger_kernel"}),
@@ -1984,24 +1985,28 @@ class OpsImplementationConfig:
             "uses int8. Projections, RoPE, and the compressed-row gather stay in the model."
         },
     )
-    dsa_indexer_implementation: Literal["eager", "cudnn", "cann", "tilelang", "triton"] = field(
+    dsa_indexer_implementation: Literal["eager", "cudnn", "cann", "tilelang", "triton", "flashmla_mlu"] = field(
         default="eager",
         metadata={
             "help": "DeepSeek sparse attention top-k indexer implementation: 'eager', 'cudnn', 'cann', "
-            "'tilelang', or 'triton'. 'cann' is the DeepSeek-V4 Ascend CANN Lightning Indexer (requires "
+            "'tilelang', 'triton', or 'flashmla_mlu' (DeepSeek-V4 on MLU). "
+            "'cann' is the DeepSeek-V4 Ascend CANN Lightning Indexer (requires "
             "cann_ops_transformer), or, for GLM-5.3-Flash, the Ascend CANN k-pool selection "
             "(pool_key_indexer; raises for padded or cached sequences, use 'eager' for those; Ulysses SP "
             "requires 'eager'); 'triton' is the DeepSeek-V4 indexer on AMD ROCm."
         },
     )
-    dsa_attention_implementation: Literal["eager", "flashmla_cudnn", "cann", "tilelang", "triton"] = field(
-        default="eager",
-        metadata={
-            "help": "DeepSeek sparse attention implementation: 'eager', 'flashmla_cudnn', 'cann', "
-            "'tilelang', or 'triton'. 'cann' is the DeepSeek-V4 / GLM-5.3-Flash Ascend CANN sparse "
-            "FlashMLA (requires cann_ops_transformer; for GLM-5.3-Flash, Ulysses SP requires 'eager'); "
-            "'triton' is DeepSeek-V4 sparse MQA on AMD ROCm."
-        },
+    dsa_attention_implementation: Literal["eager", "flashmla_cudnn", "cann", "tilelang", "triton", "flashmla_mlu"] = (
+        field(
+            default="eager",
+            metadata={
+                "help": "DeepSeek sparse attention implementation: 'eager', 'flashmla_cudnn', 'cann', "
+                "'tilelang', 'triton', or 'flashmla_mlu' (DeepSeek-V4 on MLU). "
+                "'cann' is the DeepSeek-V4 / GLM-5.3-Flash Ascend CANN sparse "
+                "FlashMLA (requires cann_ops_transformer; for GLM-5.3-Flash, Ulysses SP requires 'eager'); "
+                "'triton' is DeepSeek-V4 sparse MQA on AMD ROCm."
+            },
+        )
     )
     dllm_hole_attention_implementation: Literal["eager", "triton"] = field(
         default="eager",
@@ -2021,11 +2026,11 @@ class OpsImplementationConfig:
             "'triton' uses the fused GPU Triton kernel up to head_dim=512 (requires CUDA + triton)."
         },
     )
-    mhc_implementation: Literal["eager", "cann", "tilelang", "triton"] = field(
+    mhc_implementation: Literal["eager", "cann", "tilelang", "triton", "ligerkernel_mlu"] = field(
         default="eager",
         metadata={
-            "help": "Manifold-constrained Hyper-Connection implementation. 'tilelang' enables the "
-            "DeepSeek V4 TileKernels forward/backward path on NVIDIA SM90+; 'triton' enables DeepSeek V4 "
+            "help": "Manifold-constrained Hyper-Connection implementation. 'ligerkernel_mlu' supports BF16 V4 on MLU. "
+            "'tilelang' enables the DeepSeek V4 TileKernels forward/backward path on NVIDIA SM90+; 'triton' enables DeepSeek V4 "
             "forward/backward kernels on AMD ROCm and does not support V4.1 staggered mHC; "
             "'cann' enables the Ascend CANN fused pre/post path "
             "with a PyTorch final-head collapse (requires NPU BF16 and cann_ops_transformer); 'eager' "
@@ -2272,9 +2277,9 @@ class OpsImplementationConfig:
                         raise ValueError(
                             "moe_implementation='fused_mlu' requires apex_mlu installed on Cambricon MLU."
                         )
-                    if value == "liger_kernel" and not is_liger_kernel_mlu_available():
+                    if value in ("liger_kernel", "ligerkernel_mlu") and not is_liger_kernel_mlu_available():
                         raise ValueError(
-                            f"{field_name}='liger_kernel' requires the Cambricon MLU liger_kernel build on MLU "
+                            f"{field_name}={value!r} requires the Cambricon MLU liger_kernel build on MLU "
                             "(upstream GPU liger-kernel does not run on MLU). Install the MLU liger_kernel wheel, "
                             "set 'eager', or leave the field unset."
                         )

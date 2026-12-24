@@ -240,6 +240,9 @@ class OpRegistry:
             elif device == "mlu" and package == "liger_kernel":
                 if not import_utils.is_liger_kernel_mlu_available():
                     return False
+            elif device == "mlu" and package == "flash_mla":
+                if not import_utils.is_flash_mla_mlu_available():
+                    return False
             elif not is_package_available(package):
                 return False
         return True
@@ -312,6 +315,8 @@ class OpRegistry:
             raise RuntimeError(
                 f"Op {op!r} variant={variant!r} impl={impl!r} requires unavailable package(s): {packages}"
             )
+        if device == "mlu" and entry.requires and not self._requires_satisfied(entry):
+            raise RuntimeError(f"Op {op!r} impl={impl!r} requires the MLU build of {', '.join(entry.requires)}.")
         return entry
 
     def list_registered(self, op: str, variant: str) -> list[str]:

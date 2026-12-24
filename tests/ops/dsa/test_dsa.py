@@ -64,7 +64,8 @@ from veomni.ops.kernels.dsa.mask import (
 )
 from veomni.ops.kernels.dsa.sparse_indices import CompressedCandidates
 from veomni.ops.kernels.dsa.topk import mask_unselectable_topk_indices
-from veomni.utils.device import IS_CUDA_AVAILABLE, IS_NPU_AVAILABLE
+from veomni.utils.device import IS_CUDA_AVAILABLE, IS_MLU_AVAILABLE, IS_NPU_AVAILABLE
+from veomni.utils.import_utils import is_flash_mla_mlu_available
 
 
 # Installed Transformers implementations provide the DeepSeek-V4 and GLM eager references.
@@ -1324,6 +1325,85 @@ def test_dsa_indexer_tilelang_matches_eager():
     for actual_grad, expected_grad in zip((q_t.grad, k_t.grad, w_t.grad), (q_e.grad, k_e.grad, w_e.grad)):
         assert actual_grad is not None and expected_grad is not None
         assert_gradient_direction_and_scale(actual_grad, expected_grad, min_cosine=0.95, norm_rtol=0.25)
+
+
+_requires_flashmla_mlu = pytest.mark.skipif(
+    not IS_MLU_AVAILABLE or not is_flash_mla_mlu_available(), reason="requires the MLU build of FlashMLA"
+)
+
+
+@_requires_flashmla_mlu
+def test_dsa_attention_flashmla_mlu_matches_eager():
+    """Compare attention and gradients with repeated candidates and more slots than KV rows."""
+    torch.manual_seed(4)
+    q = torch.randn(1, 32, 64, 512, device="mlu", dtype=torch.bfloat16)
+    kv = torch.randn(1, 48, 512, device="mlu", dtype=torch.bfloat16)
+    sink = torch.randn(64, device="mlu")
+    indices = torch.randint(kv.shape[1], (1, 32, 64), device="mlu", dtype=torch.int32)
+    indices[..., -1] = -1
+    indices[:, 0] = -1
+
+    inputs = make_grad_leaves(q, kv, sink)
+    eager = resolve_op("dsa_attention", "deepseek_v4", "eager").wrapper
+    fused = resolve_op("dsa_attention", "deepseek_v4", "flashmla_mlu").wrapper
+    expected, expected_lse = _dsv4_attention_over(eager, *inputs, indices, return_lse=True)
+    actual, actual_lse = _dsv4_attention_over(fused, *inputs, indices, return_lse=True)
+    torch.testing.assert_close(actual_lse, expected_lse, rtol=2e-2, atol=2e-2)
+    torch.testing.assert_close(actual.float(), expected.float(), rtol=2e-2, atol=2e-2)
+    grad = torch.randn_like(actual)
+    expected_grads = torch.autograd.grad(expected, inputs, grad)
+    actual_grads = torch.autograd.grad(actual, inputs, grad)
+    for got, ref in zip(actual_grads, expected_grads, strict=True):
+        assert_gradient_direction_and_scale(got, ref, min_cosine=0.95, norm_rtol=0.25)
+    torch.testing.assert_close(actual_grads[-1], expected_grads[-1], rtol=2e-2, atol=2e-2)
+
+
+@_requires_flashmla_mlu
+@pytest.mark.parametrize("shards,split", [(1, None), (1, 512), (2, None), (2, 511)])
+def test_dsa_indexer_flashmla_mlu_matches_eager(shards, split, monkeypatch):
+    """Compare complete and CP queries with eager while rejecting Ulysses shards."""
+    torch.manual_seed(5)
+    seq_len, heads, dim, compress, topk = 768, 64, 128, 4, 96
+    q = torch.randn(seq_len, 1, heads, dim, device="mlu", dtype=torch.bfloat16)
+    slices = ((0, split), (split, seq_len)) if split else None
+    positions = torch.arange(seq_len, device=q.device, dtype=torch.int32)
+    starts = torch.zeros_like(positions)
+    ends = (positions + 1) // compress
+    key_count = seq_len // compress
+    if split:
+        starts[split:] = split // compress
+        ends[split:] = split // compress + (positions[split:] - split + 1) // compress
+        key_count = split // compress + (seq_len - split) // compress
+    k = torch.randn(key_count, 1, dim, device="mlu", dtype=torch.bfloat16)
+    weights = (torch.randn(seq_len, 1, heads, device="mlu") * 0.01).bfloat16().float() * (heads * dim) ** -0.5
+    inputs = make_grad_leaves(q, k, weights)
+    eager = resolve_op("dsa_indexer", "deepseek_v4", "eager").wrapper
+    fused = resolve_op("dsa_indexer", "deepseek_v4", "flashmla_mlu").wrapper
+    if shards > 1:
+        rows = slice(seq_len // shards)
+        ranges = dict(cu_seqlen_ks=starts[rows], cu_seqlen_ke=ends[rows])
+        with pytest.raises(ValueError, match="Ulysses.*eager"):
+            fused(inputs[0][rows], inputs[1], inputs[2][rows], compress, topk, packed_sequence_slices=slices, **ranges)
+        # Supply only the CP geometry. Exercise both the prefix and the cross-sample shard.
+        from veomni.ops.kernels.dsa.indexer.deepseek_v4 import flashmla_mlu
+
+        start = seq_len // shards if split else 0
+        rows = slice(start, start + seq_len // shards)
+        monkeypatch.setattr(flashmla_mlu, "_query_span", lambda length: (start, seq_len))
+        inputs = (inputs[0][rows], inputs[1], inputs[2][rows])
+        starts, ends = starts[rows], ends[rows]
+    ranges = dict(cu_seqlen_ks=starts, cu_seqlen_ke=ends) if split or shards > 1 else {}
+    expected_scores, expected_indices = eager(*inputs, compress, topk, **ranges)
+    actual_scores, actual_indices = fused(*inputs, compress, topk, packed_sequence_slices=slices, **ranges)
+    assert not actual_scores.requires_grad
+    expected_ids, expected_order = expected_indices.sort()
+    actual_ids, actual_order = actual_indices.sort()
+    torch.testing.assert_close(actual_ids, expected_ids)
+    torch.testing.assert_close(
+        actual_scores.gather(-1, actual_order), expected_scores.gather(-1, expected_order), rtol=2e-4, atol=2e-4
+    )
+    with pytest.raises(ValueError, match="compressed causal ranges"):
+        fused(*inputs, compress, topk, packed_sequence_slices=((0, 256), (256, seq_len)))
 
 
 def test_dsa_indexer_deepseek_v41_eager_two_stage_and_gradients():
